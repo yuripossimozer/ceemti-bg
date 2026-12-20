@@ -2,7 +2,7 @@
 
 \echo ''
 \echo '=============================================================================='
-\echo ' PAINEL RESUMO DA AUDITORIA (STAGING vs PRODUCAO)'
+\echo ' PAINEL RESUMO DA AUDITORIA (STAGING vs PRODUCAO - MODO ESTRITO)'
 \echo ' Escalas calibradas: nota (0 a 100) | porc_faltas (0.0 a 100.0)'
 \echo ' Legenda: [BLOQUEANTE] corrige antes de migrar | [REVISAR] conferir caso a caso'
 \echo '=============================================================================='
@@ -68,8 +68,14 @@ c05_sistec_bloq AS (
         ) b
     ) + (
         SELECT COUNT(*) FROM public.staging_sistec s
-        JOIN public.estudantes e ON e.cd_sistec = NULLIF(TRIM(s.cd_sistec), '')
+        JOIN public.estudantes e ON NULLIF(TRIM(e.cd_sistec), '') = NULLIF(TRIM(s.cd_sistec), '')
         WHERE e.nome <> TRIM(s.estudante)
+    ) + (
+        SELECT COUNT(*) FROM public.staging_sistec s
+        JOIN public.estudantes e ON e.nome = TRIM(s.estudante)
+        WHERE NULLIF(TRIM(e.cd_sistec), '') IS NOT NULL
+          AND NULLIF(TRIM(s.cd_sistec), '') IS NOT NULL
+          AND NULLIF(TRIM(e.cd_sistec), '') <> NULLIF(TRIM(s.cd_sistec), '')
     ) AS n
 ),
 c06_est_match AS (
@@ -119,27 +125,17 @@ c07_vet_novos AS (
       AND NULLIF(TRIM(r.estudante), '') IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM public.estudantes e WHERE e.nome = TRIM(r.estudante))
 ),
-c08_ocs_parecidas AS (
-    WITH stg_ocs AS (
-        SELECT DISTINCT TRIM(oc) AS oc_stg,
-               regexp_replace(lower(trim(oc)), '[^a-z0-9]', '', 'g') AS oc_norm
-        FROM public.staging_resultado
-        WHERE NULLIF(TRIM(oc), '') IS NOT NULL
-    ),
-    prod_ocs AS (
-        SELECT codigo AS oc_prod,
-               regexp_replace(lower(trim(codigo)), '[^a-z0-9]', '', 'g') AS oc_norm
-        FROM public.ocs
-    )
-    SELECT (
-        SELECT COUNT(*) FROM stg_ocs s
-        JOIN prod_ocs p ON p.oc_norm = s.oc_norm AND p.oc_prod <> s.oc_stg
-    ) + (
-        SELECT COUNT(*) FROM stg_ocs s1
-        JOIN stg_ocs s2 ON s1.oc_norm = s2.oc_norm AND s1.oc_stg < s2.oc_stg
-    ) AS n
+c08_ocs_faltantes AS (
+    SELECT COUNT(*) AS n FROM (
+        SELECT DISTINCT TRIM(r.oc) AS oc_stg
+        FROM public.staging_resultado r
+        WHERE NULLIF(TRIM(r.oc), '') IS NOT NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM public.ocs o WHERE o.codigo = TRIM(r.oc)
+          )
+    ) t
 ),
-c09_disc_oc_antiga AS (
+c09_disc_faltantes AS (
     SELECT COUNT(*) AS n FROM (
         SELECT DISTINCT o.id, TRIM(n.disciplina)
         FROM public.staging_notas n
@@ -274,21 +270,20 @@ c18_sujeira AS (
             SELECT DISTINCT turma, estudante, disciplina FROM public.staging_notas, cfg
             WHERE estudante ~ cfg.re_sujeira OR turma ~ cfg.re_sujeira OR disciplina ~ cfg.re_sujeira
         ) x
+    ) + (
+        SELECT COUNT(*) FROM public.staging_sistec, cfg
+        WHERE COALESCE(estudante, '') ~ cfg.re_sujeira
+           OR COALESCE(cd_sistec, '') ~ cfg.re_sujeira
+           OR COALESCE(ciclo, '')     ~ cfg.re_sujeira
+           OR COALESCE(curso, '')     ~ cfg.re_sujeira
     ) AS n
 ),
-c19_sistec_rev AS (
-    SELECT (
-        SELECT COUNT(*) FROM public.staging_sistec s
-        WHERE NULLIF(TRIM(s.estudante), '') IS NOT NULL
-          AND NOT EXISTS (SELECT 1 FROM public.staging_resultado r WHERE TRIM(r.estudante) = TRIM(s.estudante))
-          AND NOT EXISTS (SELECT 1 FROM public.estudantes e WHERE e.nome = TRIM(s.estudante))
-    ) + (
-        SELECT COUNT(*) FROM public.staging_sistec s
-        JOIN public.estudantes e ON e.nome = TRIM(s.estudante)
-        WHERE NULLIF(TRIM(e.cd_sistec), '') IS NOT NULL
-          AND NULLIF(TRIM(s.cd_sistec), '') IS NOT NULL
-          AND NULLIF(TRIM(e.cd_sistec), '') <> NULLIF(TRIM(s.cd_sistec), '')
-    ) AS n
+c19_sistec_orfao AS (
+    SELECT COUNT(*) AS n
+    FROM public.staging_sistec s
+    WHERE NULLIF(TRIM(s.estudante), '') IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM public.staging_resultado r WHERE TRIM(r.estudante) = TRIM(s.estudante))
+      AND NOT EXISTS (SELECT 1 FROM public.estudantes e WHERE e.nome = TRIM(s.estudante))
 )
 SELECT check_id, verificacao, qtd, status FROM (
     SELECT 1  AS ord, 'C01' AS check_id, 'Campos obrigatorios vazios (staging_resultado / staging_notas)'         AS verificacao, n AS qtd, CASE WHEN n = 0 THEN 'OK' ELSE 'BLOQUEANTE' END AS status FROM c01_vazios
@@ -299,15 +294,15 @@ SELECT check_id, verificacao, qtd, status FROM (
     UNION ALL
     SELECT 4,  'C04', 'Notas orfas (sem correspondente em staging_resultado)',                                     n, CASE WHEN n = 0 THEN 'OK' ELSE 'BLOQUEANTE' END FROM c04_orfas
     UNION ALL
-    SELECT 5,  'C05', 'Conflitos em staging_sistec (duplicatas ou colisao de cd_sistec)',                          n, CASE WHEN n = 0 THEN 'OK' ELSE 'BLOQUEANTE' END FROM c05_sistec_bloq
+    SELECT 5,  'C05', 'Conflitos em staging_sistec (duplicatas, colisao ou cd_sistec divergente)',                 n, CASE WHEN n = 0 THEN 'OK' ELSE 'BLOQUEANTE' END FROM c05_sistec_bloq
     UNION ALL
     SELECT 6,  'C06', 'Estudantes novos com possivel match em producao (grafia ou nome parecido)',                 n, CASE WHEN n = 0 THEN 'OK' ELSE 'REVISAR'    END FROM c06_est_match
     UNION ALL
     SELECT 7,  'C07', 'Estudantes novos em turmas de 2a/3a serie (conferir se transferidos)',                      n, CASE WHEN n = 0 THEN 'OK' ELSE 'REVISAR'    END FROM c07_vet_novos
     UNION ALL
-    SELECT 8,  'C08', 'OCs novas parecidas com outra OC (pontuacao/espaco diferente)',                             n, CASE WHEN n = 0 THEN 'OK' ELSE 'REVISAR'    END FROM c08_ocs_parecidas
+    SELECT 8,  'C08', 'OCs da staging_resultado nao cadastradas em public.ocs (modo estrito)',                     n, CASE WHEN n = 0 THEN 'OK' ELSE 'BLOQUEANTE' END FROM c08_ocs_faltantes
     UNION ALL
-    SELECT 9,  'C09', 'Disciplinas novas dentro de OCs ja existentes em producao',                                 n, CASE WHEN n = 0 THEN 'OK' ELSE 'REVISAR'    END FROM c09_disc_oc_antiga
+    SELECT 9,  'C09', 'Disciplinas da staging_notas nao cadastradas em public.disciplinas para a OC',              n, CASE WHEN n = 0 THEN 'OK' ELSE 'BLOQUEANTE' END FROM c09_disc_faltantes
     UNION ALL
     SELECT 10, 'C10', 'Disciplinas com grafia divergente na mesma OC dentro da staging',                           n, CASE WHEN n = 0 THEN 'OK' ELSE 'REVISAR'    END FROM c10_disc_grafia_stg
     UNION ALL
@@ -325,9 +320,9 @@ SELECT check_id, verificacao, qtd, status FROM (
     UNION ALL
     SELECT 17, 'C17', 'Variacao de dias_letivos/ch_anual na turma ou ch na disciplina',                            n, CASE WHEN n = 0 THEN 'OK' ELSE 'REVISAR'    END FROM c17_variacao
     UNION ALL
-    SELECT 18, 'C18', 'Espacos duplos, quebras de linha, NBSP ou encoding corrompido',                             n, CASE WHEN n = 0 THEN 'OK' ELSE 'REVISAR'    END FROM c18_sujeira
+    SELECT 18, 'C18', 'Espacos duplos, quebras de linha, NBSP ou encoding corrompido',                             n, CASE WHEN n = 0 THEN 'OK' ELSE 'BLOQUEANTE' END FROM c18_sujeira
     UNION ALL
-    SELECT 19, 'C19', 'staging_sistec: aluno sem correspondencia ou cd_sistec divergente de prod',                 n, CASE WHEN n = 0 THEN 'OK' ELSE 'REVISAR'    END FROM c19_sistec_rev
+    SELECT 19, 'C19', 'staging_sistec: aluno sem correspondencia em staging_resultado nem producao',               n, CASE WHEN n = 0 THEN 'OK' ELSE 'REVISAR'    END FROM c19_sistec_orfao
 ) resumo
 ORDER BY ord;
 
@@ -340,7 +335,7 @@ SELECT
     r.ano,
     TRIM(r.turma) AS turma,
     TRIM(r.oc) AS oc,
-    CASE WHEN o.id IS NULL THEN 'OC NOVA' ELSE 'OC EXISTENTE' END AS status_oc,
+    CASE WHEN o.id IS NULL THEN 'OC NAO CADASTRADA (BLOQ)' ELSE 'OC EXISTENTE' END AS status_oc,
     COUNT(DISTINCT TRIM(r.estudante)) AS total_alunos,
     COUNT(DISTINCT CASE WHEN e.id IS NOT NULL THEN TRIM(r.estudante) END) AS ja_em_prod,
     COUNT(DISTINCT CASE WHEN e.id IS NULL     THEN TRIM(r.estudante) END) AS novos,
@@ -386,8 +381,8 @@ ORDER BY tipo, ano, turma, estudante;
 
 \echo ''
 \echo '=============================================================================='
-\echo ' [3] DETALHE C05 e C19: CONFLITOS, DIVERGENCIAS E ORFAOS NA STAGING_SISTEC'
-\echo '     Esperado: 0 linhas.'
+\echo ' [3] DETALHE C05 (BLOQ) e C19 (REV): CONFLITOS E ORFAOS NA STAGING_SISTEC'
+\echo '     Esperado: 0 linhas. Qualquer item BLOQ_* impede a migracao.'
 \echo '=============================================================================='
 SELECT 'BLOQ_DUP_ESTUDANTE' AS tipo, TRIM(estudante) AS estudante, '' AS cd_staging, '' AS info_prod
 FROM public.staging_sistec
@@ -401,21 +396,21 @@ GROUP BY NULLIF(TRIM(cd_sistec), '') HAVING COUNT(*) > 1
 UNION ALL
 SELECT 'BLOQ_COLISAO_PROD', TRIM(s.estudante), NULLIF(TRIM(s.cd_sistec), ''), 'Ja pertence a: ' || e.nome
 FROM public.staging_sistec s
-JOIN public.estudantes e ON e.cd_sistec = NULLIF(TRIM(s.cd_sistec), '')
+JOIN public.estudantes e ON NULLIF(TRIM(e.cd_sistec), '') = NULLIF(TRIM(s.cd_sistec), '')
 WHERE e.nome <> TRIM(s.estudante)
+UNION ALL
+SELECT 'BLOQ_CD_DIVERGENTE', TRIM(s.estudante), NULLIF(TRIM(s.cd_sistec), ''), 'Prod ja possui: ' || e.cd_sistec
+FROM public.staging_sistec s
+JOIN public.estudantes e ON e.nome = TRIM(s.estudante)
+WHERE NULLIF(TRIM(e.cd_sistec), '') IS NOT NULL
+  AND NULLIF(TRIM(s.cd_sistec), '') IS NOT NULL
+  AND NULLIF(TRIM(e.cd_sistec), '') <> NULLIF(TRIM(s.cd_sistec), '')
 UNION ALL
 SELECT 'REV_ORFAO_IGNORADO', TRIM(s.estudante), COALESCE(s.cd_sistec, ''), 'Nao existe em resultado nem prod'
 FROM public.staging_sistec s
 WHERE NULLIF(TRIM(s.estudante), '') IS NOT NULL
   AND NOT EXISTS (SELECT 1 FROM public.staging_resultado r WHERE TRIM(r.estudante) = TRIM(s.estudante))
   AND NOT EXISTS (SELECT 1 FROM public.estudantes e WHERE e.nome = TRIM(s.estudante))
-UNION ALL
-SELECT 'REV_CD_DIVERGENTE', TRIM(s.estudante), NULLIF(TRIM(s.cd_sistec), ''), 'Prod ja possui: ' || e.cd_sistec
-FROM public.staging_sistec s
-JOIN public.estudantes e ON e.nome = TRIM(s.estudante)
-WHERE NULLIF(TRIM(e.cd_sistec), '') IS NOT NULL
-  AND NULLIF(TRIM(s.cd_sistec), '') IS NOT NULL
-  AND NULLIF(TRIM(e.cd_sistec), '') <> NULLIF(TRIM(s.cd_sistec), '')
 ORDER BY tipo, estudante;
 
 \echo ''
@@ -474,8 +469,8 @@ ORDER BY motivo, s.turma, s.estudante_staging, p.nome;
 
 \echo ''
 \echo '=============================================================================='
-\echo ' [5] DETALHE C08: OCs NOVAS PARECIDAS COM OUTRA OC (PONTUACAO/ESPACO)'
-\echo '     Esperado: 0 linhas. Evita criar OC duplicada (ex: OCT-03 vs OCT.03).'
+\echo ' [5] DETALHE C08 (BLOQUEANTE): OCs NAO CADASTRADAS EM PUBLIC.OCS'
+\echo '     Esperado: 0 linhas. Cadastre via migracao_oc.sql ou corrija a grafia.'
 \echo '=============================================================================='
 WITH stg_ocs AS (
     SELECT DISTINCT TRIM(oc) AS oc_stg,
@@ -488,19 +483,24 @@ prod_ocs AS (
            regexp_replace(lower(trim(codigo)), '[^a-z0-9]', '', 'g') AS oc_norm
     FROM public.ocs
 )
-SELECT 'STAGING_VS_PROD' AS origem, s.oc_stg AS oc_staging, p.oc_prod AS oc_parecida
+SELECT
+    CASE
+        WHEN p.oc_prod IS NOT NULL THEN 'BLOQ_OC_GRAFIA_DIVERGENTE'
+        ELSE 'BLOQ_OC_NAO_CADASTRADA'
+    END AS tipo,
+    s.oc_stg AS oc_staging,
+    COALESCE('Possivel match em prod: ' || p.oc_prod, 'Importar antes via migracao_oc.sql') AS possivel_match_ou_acao
 FROM stg_ocs s
-JOIN prod_ocs p ON p.oc_norm = s.oc_norm AND p.oc_prod <> s.oc_stg
-UNION ALL
-SELECT 'STAGING_VS_STAGING', s1.oc_stg, s2.oc_stg
-FROM stg_ocs s1
-JOIN stg_ocs s2 ON s1.oc_norm = s2.oc_norm AND s1.oc_stg < s2.oc_stg
-ORDER BY origem, oc_staging;
+LEFT JOIN prod_ocs p ON p.oc_norm = s.oc_norm AND p.oc_prod <> s.oc_stg
+WHERE NOT EXISTS (
+    SELECT 1 FROM public.ocs o WHERE o.codigo = s.oc_stg
+)
+ORDER BY tipo, s.oc_stg, p.oc_prod;
 
 \echo ''
 \echo '=============================================================================='
-\echo ' [6] DETALHE C09 e C10: DISCIPLINAS NOVAS EM OC ANTIGA OU GRAFIA DIVERGENTE'
-\echo '     Esperado: 0 linhas. Pega erros de digitacao entre planilhas ou vs prod.'
+\echo ' [6] DETALHE C09 (BLOQ) e C10 (REV): DISCIPLINAS NAO CADASTRADAS OU DIVERGENTES'
+\echo '     Esperado: 0 linhas. Qualquer BLOQ_DISC_NAO_CADASTRADA impede a migracao.'
 \echo '=============================================================================='
 WITH stg_disc AS (
     SELECT DISTINCT TRIM(r.oc) AS oc, o.id AS oc_id, TRIM(n.disciplina) AS disc_staging,
@@ -517,14 +517,15 @@ prod_disc AS (
                      'áàâãäéèêëíìîïóòôõöúùûüç', 'aaaaaeeeeiiiiooooouuuuc') AS disc_norm
     FROM public.disciplinas
 )
-SELECT 'NOVA_EM_OC_ANTIGA' AS tipo, s.oc, s.disc_staging AS detalhe, p.nome AS possivel_match
+SELECT 'BLOQ_DISC_NAO_CADASTRADA' AS tipo, s.oc, s.disc_staging AS detalhe,
+       COALESCE(p.nome, 'Cadastrar antes via migracao_oc.sql') AS possivel_match
 FROM stg_disc s
 LEFT JOIN prod_disc p ON p.oc_id = s.oc_id AND p.disc_norm = s.disc_norm
 WHERE NOT EXISTS (
     SELECT 1 FROM public.disciplinas d WHERE d.oc_id = s.oc_id AND d.nome = s.disc_staging
 )
 UNION ALL
-SELECT 'GRAFIA_DIVERGENTE_STG', TRIM(r.oc),
+SELECT 'REV_GRAFIA_DIVERGENTE_STG', TRIM(r.oc),
        STRING_AGG(DISTINCT TRIM(n.disciplina), ' | ' ORDER BY TRIM(n.disciplina)),
        'Padronizar antes de migrar'
 FROM public.staging_notas n
@@ -699,8 +700,8 @@ ORDER BY tipo, ano, turma, detalhe;
 
 \echo ''
 \echo '=============================================================================='
-\echo ' [12] DETALHE C18: ESPACOS DUPLOS, QUEBRAS DE LINHA, NBSP OU ENCODING QUEBRADO'
-\echo '      Esperado: 0 linhas.'
+\echo ' [12] DETALHE C18 (BLOQUEANTE): ESPACOS DUPLOS, QUEBRAS, NBSP OU ENCODING'
+\echo '      Esperado: 0 linhas. Qualquer linha aqui impede a migracao.'
 \echo '=============================================================================='
 WITH cfg AS (
     SELECT
@@ -718,7 +719,16 @@ WHERE estudante ~ cfg.re_sujeira OR turma ~ cfg.re_sujeira OR oc ~ cfg.re_sujeir
 UNION ALL
 SELECT DISTINCT 'staging_notas', turma, estudante, disciplina
 FROM public.staging_notas, cfg
-WHERE estudante ~ cfg.re_sujeira OR turma ~ cfg.re_sujeira OR disciplina ~ cfg.re_sujeira;
+WHERE estudante ~ cfg.re_sujeira OR turma ~ cfg.re_sujeira OR disciplina ~ cfg.re_sujeira
+UNION ALL
+SELECT 'staging_sistec', COALESCE(cd_sistec, ''), COALESCE(estudante, ''),
+       COALESCE(ciclo, '') || ' | ' || COALESCE(curso, '')
+FROM public.staging_sistec, cfg
+WHERE COALESCE(estudante, '') ~ cfg.re_sujeira
+   OR COALESCE(cd_sistec, '') ~ cfg.re_sujeira
+   OR COALESCE(ciclo, '')     ~ cfg.re_sujeira
+   OR COALESCE(curso, '')     ~ cfg.re_sujeira
+ORDER BY origem, turma, estudante;
 
 \echo ''
 \echo '=============================================================================='

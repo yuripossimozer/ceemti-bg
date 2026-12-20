@@ -28,7 +28,6 @@ DECLARE
     v_err_detalhe    TEXT;
     v_est_upd        INT;
     v_conferidos     INT;
-    v_preservados    INT;
 BEGIN
     RAISE NOTICE '==========================================================';
     RAISE NOTICE ' INICIANDO MIGRACAO STAGING_SISTEC -> PUBLIC (DRY-RUN = %)', v_dry_run;
@@ -118,7 +117,7 @@ BEGIN
         SELECT NULLIF(TRIM(s.cd_sistec), '') || ' (staging: ' || TRIM(s.estudante) || ' vs prod: ' || e.nome || ')' AS item
         FROM public.staging_sistec s
         JOIN public.estudantes e
-          ON e.cd_sistec = NULLIF(TRIM(s.cd_sistec), '')
+          ON NULLIF(TRIM(e.cd_sistec), '') = NULLIF(TRIM(s.cd_sistec), '')
         WHERE e.nome <> TRIM(s.estudante)
     ) t;
 
@@ -138,7 +137,7 @@ BEGIN
     IF v_err_count > 0 THEN
         RAISE EXCEPTION '[ABORTADO] % estudante(s) de staging_sistec nao encontrado(s) em public.estudantes (verifique grafia/acento): %', v_err_count, v_err_detalhe;
     END IF;
-    
+
     -- 0.9 Bloquear tentativa de atribuir um cd_sistec diferente a quem ja possui
     SELECT COUNT(*), LEFT(STRING_AGG(e.nome || ' (prod=' || e.cd_sistec || ', stg=' || TRIM(s.cd_sistec) || ')', '; ' ORDER BY e.nome), 400)
     INTO v_err_count, v_err_detalhe
@@ -146,7 +145,7 @@ BEGIN
     JOIN public.estudantes e ON e.nome = TRIM(s.estudante)
     WHERE NULLIF(TRIM(s.cd_sistec), '') IS NOT NULL
       AND NULLIF(TRIM(e.cd_sistec), '') IS NOT NULL
-      AND e.cd_sistec <> NULLIF(TRIM(s.cd_sistec), '');
+      AND NULLIF(TRIM(e.cd_sistec), '') <> NULLIF(TRIM(s.cd_sistec), '');
 
     IF v_err_count > 0 THEN
         RAISE EXCEPTION '[ABORTADO] % estudante(s) ja possui(em) outro cd_sistec em producao: %', v_err_count, v_err_detalhe;
@@ -178,25 +177,13 @@ BEGIN
     FROM public.staging_sistec s
     JOIN public.estudantes e ON e.nome = TRIM(s.estudante)
     WHERE NULLIF(TRIM(s.cd_sistec), '') IS NOT NULL
-      AND e.cd_sistec = NULLIF(TRIM(s.cd_sistec), '');
+      AND NULLIF(TRIM(e.cd_sistec), '') = NULLIF(TRIM(s.cd_sistec), '');
 
-    SELECT COUNT(*), LEFT(STRING_AGG(e.nome || ' (prod=' || e.cd_sistec || ', stg=' || TRIM(s.cd_sistec) || ')', '; ' ORDER BY e.nome), 400)
-    INTO v_preservados, v_err_detalhe
-    FROM public.staging_sistec s
-    JOIN public.estudantes e ON e.nome = TRIM(s.estudante)
-    WHERE NULLIF(TRIM(s.cd_sistec), '') IS NOT NULL
-      AND NULLIF(TRIM(e.cd_sistec), '') IS NOT NULL
-      AND e.cd_sistec <> NULLIF(TRIM(s.cd_sistec), '');
+    RAISE NOTICE '[ETAPA 2] Conferencia SISTEC: % de % presentes e confirmados em producao.',
+                 v_conferidos, v_stg_validos;
 
-    IF v_preservados > 0 THEN
-        RAISE NOTICE '[INFO] % estudante(s) ja tinham outro cd_sistec em producao e foram preservados: %', v_preservados, v_err_detalhe;
-    END IF;
-
-    RAISE NOTICE '[ETAPA 2] Conferencia SISTEC: % iguais + % preservados = % de %.',
-                 v_conferidos, v_preservados, (v_conferidos + v_preservados), v_stg_validos;
-
-    IF (v_conferidos + v_preservados) <> v_stg_validos THEN
-        RAISE EXCEPTION '[ABORTADO] Divergencia na reconciliacao SISTEC (% de %).', (v_conferidos + v_preservados), v_stg_validos;
+    IF v_conferidos <> v_stg_validos THEN
+        RAISE EXCEPTION '[ABORTADO] Divergencia na reconciliacao SISTEC (% conferidos vs % validos na staging).', v_conferidos, v_stg_validos;
     END IF;
 
     -- ==========================================================================

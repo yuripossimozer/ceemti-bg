@@ -12,6 +12,15 @@ DECLARE
     -- FALSE -> Aplicar alteracoes em definitivo
     v_dry_run          BOOLEAN := TRUE;
 
+    v_re_sujeira       TEXT :=
+        E'[\r\n\t]| {2,}|' || chr(160) || '|' || chr(65533)
+        || '|' || chr(195) || '[' || chr(160) || '-' || chr(191)
+        || chr(8364) || chr(8218) || chr(402) || chr(8225) || chr(8240)
+        || chr(352) || chr(338) || chr(381) || chr(8216) || chr(8217)
+        || chr(8220) || chr(8221) || chr(8226) || chr(8211) || chr(8212)
+        || chr(353) || chr(339) || chr(382) || chr(376) || ']'
+        || '|' || chr(194) || '[' || chr(160) || '-' || chr(191) || ']';
+
     v_err_count        INT;
     v_err_detalhe      TEXT;
     v_estudantes_ins   INT;
@@ -63,6 +72,38 @@ BEGIN
         RAISE EXCEPTION '[ABORTADO] staging_notas possui % linha(s) com ano, turma, estudante ou disciplina vazios.', v_err_count;
     END IF;
 
+    -- 0.3.1 Espacos duplos, quebras de linha, NBSP ou encoding corrompido (mojibake)
+    SELECT COUNT(*) INTO v_err_count
+    FROM public.staging_resultado
+    WHERE estudante ~ v_re_sujeira
+       OR turma     ~ v_re_sujeira
+       OR oc        ~ v_re_sujeira;
+
+    IF v_err_count > 0 THEN
+        RAISE EXCEPTION '[ABORTADO] staging_resultado possui % linha(s) com espacos duplos, quebras de linha, NBSP ou encoding corrompido.', v_err_count;
+    END IF;
+
+    SELECT COUNT(*) INTO v_err_count
+    FROM public.staging_notas
+    WHERE estudante  ~ v_re_sujeira
+       OR turma      ~ v_re_sujeira
+       OR disciplina ~ v_re_sujeira;
+
+    IF v_err_count > 0 THEN
+        RAISE EXCEPTION '[ABORTADO] staging_notas possui % linha(s) com espacos duplos, quebras de linha, NBSP ou encoding corrompido.', v_err_count;
+    END IF;
+
+    SELECT COUNT(*) INTO v_err_count
+    FROM public.staging_sistec
+    WHERE COALESCE(estudante, '') ~ v_re_sujeira
+       OR COALESCE(cd_sistec, '') ~ v_re_sujeira
+       OR COALESCE(ciclo, '')     ~ v_re_sujeira
+       OR COALESCE(curso, '')     ~ v_re_sujeira;
+
+    IF v_err_count > 0 THEN
+        RAISE EXCEPTION '[ABORTADO] staging_sistec possui % linha(s) com espacos duplos, quebras de linha, NBSP ou encoding corrompido.', v_err_count;
+    END IF;
+
     -- 0.4 Duplicidade interna na staging_resultado (mesmo aluno + turma + ano)
     SELECT COUNT(*) INTO v_err_count FROM (
         SELECT ano, TRIM(turma), TRIM(estudante)
@@ -100,7 +141,7 @@ BEGIN
         RAISE EXCEPTION '[ABORTADO] staging_notas possui % linha(s) sem correspondencia em staging_resultado.', v_err_count;
     END IF;
 
-    -- 0.7 Duplicidade ou colisao na staging_sistec
+    -- 0.7 Duplicidade, colisao ou divergencia na staging_sistec
     SELECT COUNT(*) INTO v_err_count FROM (
         SELECT TRIM(estudante)
         FROM public.staging_sistec
@@ -125,14 +166,30 @@ BEGIN
         RAISE EXCEPTION '[ABORTADO] staging_sistec possui % cd_sistec duplicado(s).', v_err_count;
     END IF;
 
-    SELECT COUNT(*) INTO v_err_count
-    FROM public.staging_sistec s
-    JOIN public.estudantes e
-      ON e.cd_sistec = NULLIF(TRIM(s.cd_sistec), '')
-    WHERE e.nome <> TRIM(s.estudante);
+    SELECT COUNT(*), LEFT(STRING_AGG(item, '; ' ORDER BY item), 400)
+    INTO v_err_count, v_err_detalhe
+    FROM (
+        SELECT NULLIF(TRIM(s.cd_sistec), '') || ' (staging: ' || TRIM(s.estudante) || ' vs prod: ' || e.nome || ')' AS item
+        FROM public.staging_sistec s
+        JOIN public.estudantes e
+          ON NULLIF(TRIM(e.cd_sistec), '') = NULLIF(TRIM(s.cd_sistec), '')
+        WHERE e.nome <> TRIM(s.estudante)
+    ) t;
 
     IF v_err_count > 0 THEN
-        RAISE EXCEPTION '[ABORTADO] staging_sistec possui % cd_sistec ja associado a outro estudante em producao.', v_err_count;
+        RAISE EXCEPTION '[ABORTADO] staging_sistec possui % cd_sistec ja associado a outro estudante em producao: %', v_err_count, v_err_detalhe;
+    END IF;
+
+    SELECT COUNT(*), LEFT(STRING_AGG(e.nome || ' (prod=' || e.cd_sistec || ', stg=' || TRIM(s.cd_sistec) || ')', '; ' ORDER BY e.nome), 400)
+    INTO v_err_count, v_err_detalhe
+    FROM public.staging_sistec s
+    JOIN public.estudantes e ON e.nome = TRIM(s.estudante)
+    WHERE NULLIF(TRIM(s.cd_sistec), '') IS NOT NULL
+      AND NULLIF(TRIM(e.cd_sistec), '') IS NOT NULL
+      AND NULLIF(TRIM(e.cd_sistec), '') <> NULLIF(TRIM(s.cd_sistec), '');
+
+    IF v_err_count > 0 THEN
+        RAISE EXCEPTION '[ABORTADO] staging_sistec tenta atribuir outro cd_sistec a % estudante(s) que ja possui(em) codigo em producao: %', v_err_count, v_err_detalhe;
     END IF;
 
     -- 0.8 Todas as OCs da staging_resultado devem ja existir em public.ocs
