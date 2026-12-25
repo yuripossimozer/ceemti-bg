@@ -320,18 +320,25 @@
     // =========================================================
     const SUPABASE_URL = "https://gtawjrszrzmuftzjoqyk.supabase.co";
     const SUPABASE_ANON_KEY = "sb_publishable_k7C3tn6q8LaJrco8GSdQ7A_l2qJQxIb";
-    
+
     const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
       auth: {
+        storage: window.sessionStorage,
+        persistSession: true,
+        autoRefreshToken: true,
         experimental: { passkey: true }
       }
     });
-    
-    let DADOS_RELATORIO_ATUAL = null; 
-    let DADOS_NOTAS_ATUAL = null; 
-    let TIMER_INATIVIDADE = null;
-    const SESSAO_TIMEOUT_MS = 25 * 60 * 1000; // 25 minutos
 
+    let DADOS_RELATORIO_ATUAL = null;
+    let DADOS_NOTAS_ATUAL = null;
+    let TIMER_INATIVIDADE = null;
+    let FAZENDO_LOGOUT_MANUAL = false;
+    let APP_AUTENTICADO = false;
+
+    const CHAVE_ULTIMA_ATIVIDADE = 'app_ultima_atividade';
+    const SESSAO_TIMEOUT_MS = 25 * 60 * 1000; // 25 minutos
+    
     // =========================================================
     // 2. CAMADA DE DADOS (DataService) 
     // =========================================================
@@ -457,12 +464,15 @@
       }
     };
 
-
     // =========================================================
     // BLOQUEIO DO BOTÃO VOLTAR (BFCache)
     // =========================================================
     window.addEventListener("pageshow", (event) => {
       if (event.persisted) {
+        if (sessaoExpirouPorTempo()) {
+          window.fazerLogout('expirado');
+          return;
+        }
         supabaseClient.auth.getSession().then(({ data: { session } }) => {
           if (!session) {
             document.getElementById('app-container').style.display = 'none';
@@ -475,90 +485,150 @@
     // =========================================================
     // 3. AUTENTICAÇÃO E INATIVIDADE
     // =========================================================
-    supabaseClient.auth.onAuthStateChange((event, session) => {
-      if ((event === 'SIGNED_OUT' || !session) && !FAZENDO_LOGOUT_MANUAL) {
+    function sessaoExpirouPorTempo() {
+      const ultima = Number(sessionStorage.getItem(CHAVE_ULTIMA_ATIVIDADE) || 0);
+      return ultima > 0 && (Date.now() - ultima >= SESSAO_TIMEOUT_MS);
+    }
+
+    function armarTimerInatividade() {
+      if (TIMER_INATIVIDADE) clearTimeout(TIMER_INATIVIDADE);
+      const ultima = Number(sessionStorage.getItem(CHAVE_ULTIMA_ATIVIDADE) || Date.now());
+      const restante = Math.max(0, SESSAO_TIMEOUT_MS - (Date.now() - ultima));
+
+      TIMER_INATIVIDADE = setTimeout(() => {
+        window.fazerLogout('expirado');
+      }, restante);
+    }
+
+    function registrarAtividade() {
+      if (!APP_AUTENTICADO || FAZENDO_LOGOUT_MANUAL) return;
+
+      if (sessaoExpirouPorTempo()) {
+        window.fazerLogout('expirado');
+        return;
+      }
+
+      sessionStorage.setItem(CHAVE_ULTIMA_ATIVIDADE, String(Date.now()));
+      armarTimerInatividade();
+    }
+
+    function verificarExpiracaoAoRetornar() {
+      if (!APP_AUTENTICADO || FAZENDO_LOGOUT_MANUAL) return;
+
+      if (sessaoExpirouPorTempo()) {
+        window.fazerLogout('expirado');
+      } else {
+        armarTimerInatividade();
+      }
+    }
+
+    supabaseClient.auth.onAuthStateChange((event) => {
+      if (event === 'SIGNED_OUT' && !FAZENDO_LOGOUT_MANUAL) {
+        sessionStorage.removeItem(CHAVE_ULTIMA_ATIVIDADE);
         document.getElementById('app-container').style.display = 'none';
         window.location.replace("index.html");
       }
     });
-    
+
     window.onload = async function() {
       try {
         if (document.documentElement.getAttribute('data-theme') === 'dark') {
-           const icon = document.getElementById('icon-theme');
-           if (icon) icon.classList.replace('fa-moon', 'fa-sun');
+          const icon = document.getElementById('icon-theme');
+          if (icon) icon.classList.replace('fa-moon', 'fa-sun');
         }
         window.carregarConfig();
-      } catch(e) {}
+      } catch (e) {}
 
-      if (window.location.hash) {
-        window.history.replaceState(null, document.title, window.location.pathname + window.location.search);
-      }
+      const retornoOAuth =
+        window.location.hash.includes('access_token') ||
+        new URLSearchParams(window.location.search).has('code');
 
-      try { 
+      try {
         const { data: { user }, error } = await supabaseClient.auth.getUser();
 
+        if (window.location.hash) {
+          window.history.replaceState(null, document.title, window.location.pathname + window.location.search);
+        }
+
         if (error || !user) {
+          sessionStorage.removeItem(CHAVE_ULTIMA_ATIVIDADE);
           window.location.replace("index.html");
           return;
         }
 
+        if (!retornoOAuth && sessaoExpirouPorTempo()) {
+          window.fazerLogout('expirado');
+          return;
+        }
+
         const { data: permData, error: permError } = await supabaseClient
-            .from('usuarios_permitidos')
-            .select('email')
-            .eq('email', user.email);
-        
+          .from('usuarios_permitidos')
+          .select('email')
+          .eq('email', user.email);
+
         if (permError || !permData || permData.length === 0) {
           window.fazerLogout('nao_autorizado');
           return;
         }
 
         if (document.getElementById('lblUserEmail')) {
-            document.getElementById('lblUserEmail').innerText = user.email;
+          document.getElementById('lblUserEmail').innerText = user.email;
         }
 
         await window.inicializarApp();
-    
+
+        APP_AUTENTICADO = true;
+        sessionStorage.setItem(CHAVE_ULTIMA_ATIVIDADE, String(Date.now()));
+        armarTimerInatividade();
+
         document.getElementById('overlay-loading').style.display = 'none';
         document.getElementById('app-container').style.display = 'block';
-        reiniciarTimerInatividade();
 
       } catch (e) {
-        document.getElementById('loading-error').innerText = (e.message || JSON.stringify(e)); 
+        document.getElementById('loading-error').innerText = (e.message || JSON.stringify(e));
         setTimeout(() => window.fazerLogout(), 3000);
       }
     };
-    
+
     window.fazerLogout = async function(motivo) {
-      FAZENDO_LOGOUT_MANUAL = true; 
+      if (FAZENDO_LOGOUT_MANUAL) return;
+      FAZENDO_LOGOUT_MANUAL = true;
+      APP_AUTENTICADO = false;
+
+      if (TIMER_INATIVIDADE) clearTimeout(TIMER_INATIVIDADE);
+      sessionStorage.removeItem(CHAVE_ULTIMA_ATIVIDADE);
+
       document.getElementById('app-container').style.display = 'none';
       const overlay = document.getElementById('overlay-loading');
       overlay.style.display = 'flex';
-      
+
       overlay.innerHTML = `
         <div class="spinner-border text-primary" style="width: 3rem; height: 3rem;"></div>
         <p class="mt-3 small fw-bold" style="color: var(--text-secondary); letter-spacing: 1px;">ENCERRANDO SESSÃO</p>
       `;
 
-      await supabaseClient.auth.signOut();
-      
+      try {
+        await supabaseClient.auth.signOut();
+      } catch (e) {}
+
       let urlDestino = "index.html";
       if (motivo === 'expirado') urlDestino += "?erro=expirado";
       else if (motivo === 'nao_autorizado') urlDestino += "?erro=nao_autorizado";
-      
+
       window.location.replace(urlDestino);
     };
 
-    function reiniciarTimerInatividade() {
-      if (TIMER_INATIVIDADE) clearTimeout(TIMER_INATIVIDADE);
-      TIMER_INATIVIDADE = setTimeout(() => {
-        window.fazerLogout('expirado');
-      }, SESSAO_TIMEOUT_MS);
-    }
+    ['click', 'keydown', 'touchstart', 'change'].forEach(evt => {
+      document.addEventListener(evt, registrarAtividade, { passive: true });
+    });
 
-    document.addEventListener("click", reiniciarTimerInatividade);
-    document.addEventListener("keypress", reiniciarTimerInatividade);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        verificarExpiracaoAoRetornar();
+      }
+    });
 
+    window.addEventListener('focus', verificarExpiracaoAoRetornar);
 
     // =========================================================
     // 4. MANIPULAÇÃO DE UI E RENDERIZAÇÃO 
