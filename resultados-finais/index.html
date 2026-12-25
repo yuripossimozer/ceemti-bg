@@ -141,55 +141,78 @@
     </div>
   </div>
 
-  <script>
+<script>
   const SUPABASE_URL = "https://gtawjrszrzmuftzjoqyk.supabase.co";
   const SUPABASE_ANON_KEY = "sb_publishable_k7C3tn6q8LaJrco8GSdQ7A_l2qJQxIb";
-  
+
+  const CHAVE_ULTIMA_ATIVIDADE = 'app_ultima_atividade';
+  const SESSAO_TIMEOUT_MS = 25 * 60 * 1000; // 25 minutos
+
   const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
     auth: {
+      storage: window.sessionStorage,
+      persistSession: true,
+      autoRefreshToken: true,
       experimental: { passkey: true }
     }
   });
 
+  function sessaoExpirouPorTempo() {
+    const ultima = Number(sessionStorage.getItem(CHAVE_ULTIMA_ATIVIDADE) || 0);
+    return ultima > 0 && (Date.now() - ultima >= SESSAO_TIMEOUT_MS);
+  }
+
   window.onload = async function() {
-    const { data: { session } } = await supabaseClient.auth.getSession();
-    if (session) {
-      window.location.href = 'resultados.html'; 
+    if (sessaoExpirouPorTempo()) {
+      sessionStorage.removeItem(CHAVE_ULTIMA_ATIVIDADE);
+      await supabaseClient.auth.signOut();
+      window.location.replace('index.html?erro=expirado');
+      return;
+    }
+
+    const { data: { user } } = await supabaseClient.auth.getUser();
+    if (user) {
+      window.location.href = 'resultados.html';
     }
   };
 
   async function fazerLogin() {
-    let currentUrl = window.location.origin + window.location.pathname;
-    let redirectUrl = currentUrl.replace('index.html', '') + 'resultados.html';
+    sessionStorage.removeItem(CHAVE_ULTIMA_ATIVIDADE);
 
-    const { data, error } = await supabaseClient.auth.signInWithOAuth({
+    const path = window.location.pathname;
+    const basePath = (path.endsWith('/') || path.endsWith('.html')) ? path : path + '/';
+    const redirectUrl = new URL('resultados.html', window.location.origin + basePath).href;
+
+    const { error } = await supabaseClient.auth.signInWithOAuth({
       provider: 'google',
       options: {
         redirectTo: redirectUrl
       }
     });
-    
+
     if (error) {
       document.getElementById('login-error').innerText = "Erro ao conectar: " + error.message;
     }
-  };
+  }
 
   async function fazerLoginPasskey() {
     const btn = document.getElementById('btn-login-passkey');
     const originalText = btn.innerHTML;
-  
+
     btn.innerHTML = '<span class="spinner-border spinner-border-sm" role="status" aria-hidden="true" style="margin-right: 8px;"></span> Autenticando...';
     btn.style.pointerEvents = 'none';
     document.getElementById('login-error').innerText = "";
 
     try {
-      const { data, error } = await supabaseClient.auth.signInWithPasskey();
-    
+      sessionStorage.removeItem(CHAVE_ULTIMA_ATIVIDADE);
+      const { error } = await supabaseClient.auth.signInWithPasskey();
+
       if (error) {
         document.getElementById('login-error').innerText = "Erro ao entrar com Passkey: " + error.message;
         btn.innerHTML = originalText;
         btn.style.pointerEvents = 'auto';
       } else {
+        sessionStorage.setItem(CHAVE_ULTIMA_ATIVIDADE, String(Date.now()));
         window.location.href = 'resultados.html';
       }
     } catch (err) {
@@ -197,7 +220,7 @@
       btn.innerHTML = originalText;
       btn.style.pointerEvents = 'auto';
     }
-  };
+  }
 </script>
   
 <script>
