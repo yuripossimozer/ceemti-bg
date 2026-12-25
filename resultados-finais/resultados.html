@@ -109,6 +109,27 @@
       border: 1px solid var(--outline-variant);
     }
     .app-title { font-weight: 700; color: var(--text-secondary); font-size: 1.25rem; }
+    .session-timer {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 0.72rem;
+      font-weight: 500;
+      color: var(--text-secondary);
+      opacity: 0.7;
+      font-variant-numeric: tabular-nums;
+      margin-top: 2px;
+      transition: color 0.3s ease, opacity 0.3s ease;
+      user-select: none;
+    }
+    .session-timer.expiring {
+      color: #dc3545;
+      opacity: 1;
+      font-weight: 700;
+    }
+    [data-theme="dark"] .session-timer.expiring {
+      color: #f28b82;
+    }
     .m-card {
       background-color: var(--surface-container);
       border-radius: var(--radius-card);
@@ -211,8 +232,12 @@
        ========================================= -->
   <div class="container" id="app-container">
     <div class="app-bar">
-      <div class="d-flex align-items-center gap-2">
-        <span class="app-title">RESULTADOS FINAIS</span>
+      <div class="d-flex flex-column">
+        <span class="app-title" style="line-height: 1.15;">RESULTADOS FINAIS</span>
+        <span id="session-timer" class="session-timer" title="Tempo restante até encerrar a sessão por inatividade">
+          <i class="far fa-clock"></i>
+          <span id="session-timer-text">--:--</span>
+        </span>
       </div>
       <div class="d-flex gap-2">
         <a href="../index.html" class="btn-icon" title="Voltar ao Início"><i class="fas fa-home"></i></a>
@@ -332,7 +357,7 @@
 
     let DADOS_RELATORIO_ATUAL = null;
     let DADOS_NOTAS_ATUAL = null;
-    let TIMER_INATIVIDADE = null;
+    let INTERVALO_TIMER = null;
     let FAZENDO_LOGOUT_MANUAL = false;
     let APP_AUTENTICADO = false;
 
@@ -477,6 +502,8 @@
           if (!session) {
             document.getElementById('app-container').style.display = 'none';
             window.location.replace("index.html");
+          } else {
+            atualizarContadorInatividade();
           }
         });
       }
@@ -490,14 +517,46 @@
       return ultima > 0 && (Date.now() - ultima >= SESSAO_TIMEOUT_MS);
     }
 
-    function armarTimerInatividade() {
-      if (TIMER_INATIVIDADE) clearTimeout(TIMER_INATIVIDADE);
-      const ultima = Number(sessionStorage.getItem(CHAVE_ULTIMA_ATIVIDADE) || Date.now());
-      const restante = Math.max(0, SESSAO_TIMEOUT_MS - (Date.now() - ultima));
+    function calcularRestanteMs() {
+      const ultima = Number(sessionStorage.getItem(CHAVE_ULTIMA_ATIVIDADE) || 0);
+      if (!ultima) return SESSAO_TIMEOUT_MS;
+      return Math.max(0, SESSAO_TIMEOUT_MS - (Date.now() - ultima));
+    }
 
-      TIMER_INATIVIDADE = setTimeout(() => {
+    function formatarTempoMMSS(ms) {
+      const totalSegundos = Math.ceil(ms / 1000);
+      const minutos = Math.floor(totalSegundos / 60);
+      const segundos = totalSegundos % 60;
+      return `${String(minutos).padStart(2, '0')}:${String(segundos).padStart(2, '0')}`;
+    }
+
+    function atualizarContadorInatividade() {
+      if (!APP_AUTENTICADO || FAZENDO_LOGOUT_MANUAL) return;
+
+      const restante = calcularRestanteMs();
+      const timerEl = document.getElementById('session-timer');
+      const textoEl = document.getElementById('session-timer-text');
+
+      if (restante <= 0) {
+        if (textoEl) textoEl.textContent = '00:00';
         window.fazerLogout('expirado');
-      }, restante);
+        return;
+      }
+
+      if (textoEl) {
+        textoEl.textContent = formatarTempoMMSS(restante);
+      }
+
+      if (timerEl) {
+        const limiteAlerta = Math.min(2 * 60 * 1000, SESSAO_TIMEOUT_MS * 0.25);
+        timerEl.classList.toggle('expiring', restante <= limiteAlerta);
+      }
+    }
+
+    function iniciarMonitoramentoInatividade() {
+      if (INTERVALO_TIMER) clearInterval(INTERVALO_TIMER);
+      atualizarContadorInatividade();
+      INTERVALO_TIMER = setInterval(atualizarContadorInatividade, 1000);
     }
 
     function registrarAtividade() {
@@ -509,21 +568,12 @@
       }
 
       sessionStorage.setItem(CHAVE_ULTIMA_ATIVIDADE, String(Date.now()));
-      armarTimerInatividade();
-    }
-
-    function verificarExpiracaoAoRetornar() {
-      if (!APP_AUTENTICADO || FAZENDO_LOGOUT_MANUAL) return;
-
-      if (sessaoExpirouPorTempo()) {
-        window.fazerLogout('expirado');
-      } else {
-        armarTimerInatividade();
-      }
+      atualizarContadorInatividade();
     }
 
     supabaseClient.auth.onAuthStateChange((event) => {
       if (event === 'SIGNED_OUT' && !FAZENDO_LOGOUT_MANUAL) {
+        if (INTERVALO_TIMER) clearInterval(INTERVALO_TIMER);
         sessionStorage.removeItem(CHAVE_ULTIMA_ATIVIDADE);
         document.getElementById('app-container').style.display = 'none';
         window.location.replace("index.html");
@@ -579,7 +629,7 @@
 
         APP_AUTENTICADO = true;
         sessionStorage.setItem(CHAVE_ULTIMA_ATIVIDADE, String(Date.now()));
-        armarTimerInatividade();
+        iniciarMonitoramentoInatividade();
 
         document.getElementById('overlay-loading').style.display = 'none';
         document.getElementById('app-container').style.display = 'block';
@@ -595,7 +645,10 @@
       FAZENDO_LOGOUT_MANUAL = true;
       APP_AUTENTICADO = false;
 
-      if (TIMER_INATIVIDADE) clearTimeout(TIMER_INATIVIDADE);
+      if (INTERVALO_TIMER) {
+        clearInterval(INTERVALO_TIMER);
+        INTERVALO_TIMER = null;
+      }
       sessionStorage.removeItem(CHAVE_ULTIMA_ATIVIDADE);
 
       document.getElementById('app-container').style.display = 'none';
@@ -617,19 +670,7 @@
 
       window.location.replace(urlDestino);
     };
-
-    ['click', 'keydown', 'touchstart', 'change'].forEach(evt => {
-      document.addEventListener(evt, registrarAtividade, { passive: true });
-    });
-
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') {
-        verificarExpiracaoAoRetornar();
-      }
-    });
-
-    window.addEventListener('focus', verificarExpiracaoAoRetornar);
-
+    
     // =========================================================
     // 4. MANIPULAÇÃO DE UI E RENDERIZAÇÃO 
     // =========================================================
